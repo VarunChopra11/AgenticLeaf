@@ -87,8 +87,17 @@ class PDFValidator {
           const bfCharMatches = decompressed.matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g)
           for (const m of bfCharMatches) {
             const code = parseInt(m[1], 16)
-            const uni = String.fromCodePoint(parseInt(m[2], 16))
-            cMap.set(code, uni)
+            try {
+              let uni = ''
+              const hexVal = m[2]
+              for (let i = 0; i < hexVal.length; i += 4) {
+                const cp = parseInt(hexVal.slice(i, i + 4), 16)
+                if (cp >= 0 && cp <= 0x10ffff) {
+                  uni += String.fromCodePoint(cp)
+                }
+              }
+              if (uni) cMap.set(code, uni)
+            } catch (_) {}
           }
         } else if (decompressed.includes('ET') || decompressed.includes('BT') || decompressed.includes('Tj') || decompressed.includes('TJ')) {
           textStreams.push(decompressed)

@@ -17,7 +17,9 @@ async function main() {
     case 'serve': {
       const portArgIdx = args.indexOf('--port')
       const port = portArgIdx !== -1 ? parseInt(args[portArgIdx + 1], 10) : (process.env.PORT || 3013)
-      startServer(port)
+      const hostArgIdx = args.indexOf('--host')
+      const host = hostArgIdx !== -1 ? args[hostArgIdx + 1] : (process.env.HOST || '127.0.0.1')
+      startServer(port, { host })
       break
     }
 
@@ -86,11 +88,11 @@ async function main() {
       console.log(`AgenticLeaf - Agent-first LaTeX Editor & Compilation Engine
 
 Commands:
-  serve [--port <port>]    Start REST API server (default 3013)
-  mcp                      Start native Model Context Protocol (stdio) server
-  compile <projectId>      Compile a LaTeX project
-  tailor <projectId> --jd  Tailor resume to job description
-  help                     Show this help screen
+  serve [--port <port>] [--host <host>]  Start REST API server (default 127.0.0.1:3013)
+  mcp                                    Start native Model Context Protocol (stdio) server
+  compile <projectId>                    Compile a LaTeX project
+  tailor <projectId> --jd                Tailor resume to job description
+  help                                   Show this help screen
 `)
       process.exit(0)
     }

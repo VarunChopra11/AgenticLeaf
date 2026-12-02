@@ -7,12 +7,40 @@ class ResumeTailor {
    */
   static escapeLatex(text) {
     if (!text || typeof text !== 'string') return ''
-    return text
-      .replace(/&/g, '\\&')
-      .replace(/%/g, '\\%')
-      .replace(/\$/g, '\\$')
-      .replace(/#/g, '\\#')
-      .replace(/_/g, '\\_')
+    const replacements = {
+      '\\': '\\textbackslash{}',
+      '{': '\\{',
+      '}': '\\}',
+      '^': '\\textasciicircum{}',
+      '~': '\\textasciitilde{}',
+      '&': '\\&',
+      '%': '\\%',
+      '$': '\\$',
+      '#': '\\#',
+      '_': '\\_'
+    }
+    return text.replace(/[\\{}^~&%$#_]/g, (ch) => replacements[ch])
+  }
+
+  /**
+   * Applies a transformation strictly within the body of the matched \section,
+   * bounded before the next \section/\chapter/\part or \end{document}.
+   */
+  static _replaceInSection(source, sectionHeaderRegex, transformBodyFn) {
+    const headerMatch = sectionHeaderRegex.exec(source)
+    if (!headerMatch) return source
+
+    const bodyStart = headerMatch.index + headerMatch[0].length
+    const rest = source.slice(bodyStart)
+    const nextBoundaryRegex = /\\(?:section|chapter|part)\*?(?:\[[^\]]*\])?\s*\{|\\end\{document\}/i
+    const boundaryMatch = nextBoundaryRegex.exec(rest)
+    const bodyEnd = boundaryMatch ? bodyStart + boundaryMatch.index : source.length
+
+    const sectionBody = source.slice(bodyStart, bodyEnd)
+    const updatedBody = transformBodyFn(sectionBody)
+    if (updatedBody === sectionBody) return source
+
+    return source.slice(0, bodyStart) + updatedBody + source.slice(bodyEnd)
   }
 
   /**
@@ -59,14 +87,26 @@ class ResumeTailor {
     // 1. Read existing resume
     const originalSource = await projectStore.readFile(projectId, targetFile)
 
-    // 2. Preserve original copy and git checkpoint
+    // 2. Preserve original copy and git checkpoint (idempotent across repeat runs)
     const ext = path.extname(targetFile)
     const base = path.basename(targetFile, ext)
-    const originalFile = `${base}.original${ext}`
+    const dir = path.dirname(targetFile)
+    const originalFile = dir === '.' ? `${base}.original${ext}` : path.posix.join(dir.replace(/\\/g, '/'), `${base}.original${ext}`)
 
     if (preserveOriginal) {
-      await projectStore.writeFile(projectId, originalFile, originalSource, 'chore: preserve original resume')
-      await projectStore.createCheckpoint(projectId, 'checkpoint-original')
+      const originalExists = typeof projectStore.fileExists === 'function'
+        ? await projectStore.fileExists(projectId, originalFile)
+        : false
+      if (!originalExists) {
+        await projectStore.writeFile(projectId, originalFile, originalSource, 'chore: preserve original resume')
+      }
+
+      const checkpointExists = typeof projectStore.hasCheckpoint === 'function'
+        ? await projectStore.hasCheckpoint(projectId, 'checkpoint-original')
+        : false
+      if (!checkpointExists) {
+        await projectStore.createCheckpoint(projectId, 'checkpoint-original', { overwrite: false })
+      }
     }
 
     // 3. Extract keywords from job description
@@ -75,28 +115,36 @@ class ResumeTailor {
     // 4. Tailor LaTeX content while strictly preserving factual accuracy
     let tailoredSource = originalSource
 
-    // A. Tailor Professional Summary / Objective if present
+    // A. Tailor Professional Summary / Objective strictly within its own \section
     if (jdKeywords.length > 0) {
-      const summaryRegex = /(\\section\*?\{Professional Summary\}[\s\S]*?\\begin\{itemize\}[\s\S]*?\\item\s*)([\s\S]*?)(\\end\{itemize\})/i
-      if (summaryRegex.test(tailoredSource)) {
-        const topSkills = jdKeywords.slice(0, 4).join(', ')
-        const tailoredSummary = `Results-driven engineer with deep expertise across ${ResumeTailor.escapeLatex(topSkills)}, distributed systems architecture, and production developer tooling.`
-        tailoredSource = tailoredSource.replace(summaryRegex, `$1${tailoredSummary}\n$3`)
-      }
+      const summarySectionRegex = /\\section\*?(?:\[[^\]]*\])?\{\s*Professional Summary\s*\}/i
+      const summaryItemizeRegex = /(\\begin\{itemize\}[\s\S]*?\\item\s*)([\s\S]*?)(\\end\{itemize\})/i
+      const topSkills = jdKeywords.slice(0, 4).join(', ')
+      const tailoredSummary = `Results-driven engineer with deep expertise across ${ResumeTailor.escapeLatex(topSkills)}, distributed systems architecture, and production developer tooling.`
+
+      tailoredSource = ResumeTailor._replaceInSection(tailoredSource, summarySectionRegex, (sectionBody) => {
+        if (!summaryItemizeRegex.test(sectionBody)) return sectionBody
+        return sectionBody.replace(
+          summaryItemizeRegex,
+          (_, prefix, _existing, suffix) => `${prefix}${tailoredSummary}\n${suffix}`
+        )
+      })
     }
 
-    // B. Re-prioritize and inject relevant matched skills
+    // B. Re-prioritize and inject relevant matched skills strictly within Technical Skills \section
     if (jdKeywords.length > 0) {
-      const skillsRegex = /(\\section\*?\{Technical Skills\}[\s\S]*?\\begin\{itemize\})([\s\S]*?)(\\end\{itemize\})/i
-      const match = tailoredSource.match(skillsRegex)
-      if (match) {
-        const currentSkillsBlock = match[2]
-        // Add specialized skills line highlighting JD competencies
-        const jdSkillsLine = `\\item \\textbf{Core Competencies}: ${ResumeTailor.escapeLatex(jdKeywords.join(', '))}\n`
-        if (!currentSkillsBlock.includes('Core Competencies')) {
-          tailoredSource = tailoredSource.replace(skillsRegex, `$1\n${jdSkillsLine}$2$3`)
-        }
-      }
+      const skillsSectionRegex = /\\section\*?(?:\[[^\]]*\])?\{\s*Technical Skills\s*\}/i
+      const skillsItemizeRegex = /(\\begin\{itemize\})([\s\S]*?)(\\end\{itemize\})/i
+      const jdSkillsLine = `\\item \\textbf{Core Competencies}: ${ResumeTailor.escapeLatex(jdKeywords.join(', '))}\n`
+
+      tailoredSource = ResumeTailor._replaceInSection(tailoredSource, skillsSectionRegex, (sectionBody) => {
+        const match = sectionBody.match(skillsItemizeRegex)
+        if (!match || match[2].includes('Core Competencies')) return sectionBody
+        return sectionBody.replace(
+          skillsItemizeRegex,
+          (_, open, currentSkillsBlock, close) => `${open}\n${jdSkillsLine}${currentSkillsBlock}${close}`
+        )
+      })
     }
 
     // 5. Write tailored source to targetFile and commit

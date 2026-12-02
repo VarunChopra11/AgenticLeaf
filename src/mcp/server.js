@@ -3,10 +3,12 @@ const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio
 const { ListToolsRequestSchema, CallToolRequestSchema } = require('@modelcontextprotocol/sdk/types.js')
 const path = require('path')
 const fs = require('fs')
+const os = require('os')
 const ProjectStore = require('../core/storage/project-store')
 const CLSIEngine = require('../core/compiler/clsi-engine')
 const ResumeTailor = require('../core/workflows/resume-tailor')
 const PDFValidator = require('../core/validator/pdf-validator')
+const PathSanitizer = require('../core/security/path-sanitizer')
 const { parseLogs } = require('../core/parsers')
 
 function createMcpServer(options = {}) {
@@ -290,7 +292,8 @@ function createMcpServer(options = {}) {
           return { content: [{ type: 'text', text: JSON.stringify({ path: pdfPath, sizeBytes: stat.size }, null, 2) }] }
         }
         case 'export_project_zip': {
-          const zipPath = args.outputZipPath || path.join('/tmp', `export_${args.projectId}_${Date.now()}.zip`)
+          const safeId = PathSanitizer.sanitizeFilename(args.projectId)
+          const zipPath = args.outputZipPath || path.join(os.tmpdir(), `export_${safeId}_${Date.now()}.zip`)
           const res = await projectStore.exportZip(args.projectId, zipPath)
           return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] }
         }
@@ -332,9 +335,37 @@ function createMcpServer(options = {}) {
 }
 
 async function startMcpServer(options = {}) {
-  const server = createMcpServer(options)
+  const projectStore = options.projectStore || new ProjectStore()
+  const clsiEngine = options.clsiEngine || new CLSIEngine()
+
+  if (options.skipDependencyCheck !== true) {
+    clsiEngine.verifyDependencies()
+  }
+
+  const server = createMcpServer({ ...options, projectStore, clsiEngine })
   const transport = new StdioServerTransport()
   await server.connect(transport)
+
+  if (options.handleSignals !== false) {
+    let shuttingDown = false
+    const shutdown = async () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      const forceTimer = setTimeout(() => process.exit(1), 5000)
+      forceTimer.unref()
+      try {
+        await server.close()
+      } catch (_) {}
+      clearTimeout(forceTimer)
+      process.exit(0)
+    }
+
+    const onSigInt = () => { shutdown() }
+    const onSigTerm = () => { shutdown() }
+    process.once('SIGINT', onSigInt)
+    process.once('SIGTERM', onSigTerm)
+  }
+
   return server
 }
 

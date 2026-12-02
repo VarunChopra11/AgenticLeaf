@@ -1,15 +1,79 @@
 const fs = require('fs')
+const os = require('os')
 const path = require('path')
-const { spawn } = require('child_process')
+const { spawn, execFileSync } = require('child_process')
 const PathSanitizer = require('../security/path-sanitizer')
 const { parseLogs } = require('../parsers')
 
 class CLSIEngine {
   constructor(options = {}) {
-    const localTectonic = path.join(process.env.HOME || '', '.local/bin/tectonic')
-    const fallbackPath = fs.existsSync(localTectonic) ? localTectonic : 'tectonic'
+    const homeDir = process.env.HOME || os.homedir()
+    const localTectonic = homeDir ? path.join(homeDir, '.local/bin/tectonic') : ''
+    const fallbackPath = (localTectonic && fs.existsSync(localTectonic)) ? localTectonic : 'tectonic'
     this.tectonicPath = options.tectonicPath || process.env.TECTONIC_PATH || fallbackPath
+    this.defaultCompiler = options.defaultCompiler || process.env.AGENTICLEAF_COMPILER || 'tectonic'
     this.defaultTimeoutMs = options.defaultTimeoutMs || 60000
+  }
+
+  /**
+   * Builds execution environment without adding '.' to PATH when compiler is a bare command name.
+   */
+  _buildExecutionEnv() {
+    const env = { ...process.env }
+    if (this.tectonicPath && this.tectonicPath !== path.basename(this.tectonicPath)) {
+      const tectonicDir = path.resolve(path.dirname(this.tectonicPath))
+      const currentPath = process.env.PATH || ''
+      const pathParts = currentPath.split(path.delimiter).filter(Boolean)
+      if (!pathParts.includes(tectonicDir)) {
+        env.PATH = currentPath ? `${tectonicDir}${path.delimiter}${currentPath}` : tectonicDir
+      }
+    }
+    return env
+  }
+
+  /**
+   * Verifies that git and the configured LaTeX compiler are available on startup.
+   * Throws a descriptive Error if a required dependency is missing.
+   */
+  verifyDependencies(options = {}) {
+    const compiler = options.compiler || this.defaultCompiler || 'tectonic'
+    const env = this._buildExecutionEnv()
+    const status = { ok: true, git: null, compiler: null }
+
+    try {
+      const gitOut = execFileSync('git', ['--version'], {
+        encoding: 'utf-8',
+        env,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }).trim()
+      status.git = { available: true, version: gitOut }
+    } catch (err) {
+      throw new Error(
+        `Startup dependency check failed: 'git' is not available (${err.message}). Install git and ensure it is on PATH.`
+      )
+    }
+
+    const compilerCmd = compiler === 'tectonic' ? this.tectonicPath : compiler
+    try {
+      const compilerOut = execFileSync(compilerCmd, ['--version'], {
+        encoding: 'utf-8',
+        env,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }).trim()
+      status.compiler = {
+        name: compiler,
+        command: compilerCmd,
+        available: true,
+        version: compilerOut.split(/\r?\n/)[0]
+      }
+    } catch (err) {
+      throw new Error(
+        `Startup dependency check failed: compiler '${compilerCmd}' is not available (${err.message}). ` +
+        `Install ${compiler} or set TECTONIC_PATH to the compiler binary.`
+      )
+    }
+
+    return status
   }
 
   /**
@@ -21,8 +85,9 @@ class CLSIEngine {
   async compile(projectDir, options = {}) {
     const startTime = Date.now()
     const rootResourcePath = options.rootResourcePath || 'main.tex'
-    const compiler = options.compiler || 'tectonic'
-    const timeoutMs = (options.timeout ? options.timeout * 1000 : this.defaultTimeoutMs)
+    const compiler = options.compiler || this.defaultCompiler || 'tectonic'
+    const parsedTimeout = Number(options.timeout)
+    const timeoutMs = (parsedTimeout > 0 ? parsedTimeout * 1000 : this.defaultTimeoutMs)
 
     // Validate root resource path against projectDir
     let safeRootPath
@@ -91,14 +156,18 @@ class CLSIEngine {
     let logPath = null
     let logText = runResult.stdout + '\n' + runResult.stderr
     const candidateLog = path.join(outputDir, `${baseName}.log`)
+    const genericLog = path.join(outputDir, 'output.log')
     if (fs.existsSync(candidateLog)) {
       logPath = candidateLog
       try {
         logText = fs.readFileSync(candidateLog, 'utf-8')
+        if (candidateLog !== genericLog) {
+          fs.copyFileSync(candidateLog, genericLog)
+        }
       } catch (_) {}
     } else {
       // Write captured log
-      logPath = path.join(outputDir, 'output.log')
+      logPath = genericLog
       try {
         fs.writeFileSync(logPath, logText, 'utf-8')
       } catch (_) {}
@@ -148,10 +217,7 @@ class CLSIEngine {
 
       const proc = spawn(cmd, args, {
         cwd,
-        env: {
-          ...process.env,
-          PATH: `${path.dirname(this.tectonicPath)}:${process.env.PATH}`
-        }
+        env: this._buildExecutionEnv()
       })
 
       const timer = setTimeout(() => {

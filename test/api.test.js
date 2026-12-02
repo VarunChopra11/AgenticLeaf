@@ -109,6 +109,45 @@ test('REST API - full lifecycle and Overleaf CLSI endpoints', async () => {
     const delRes = await fetch(`${baseUrl}/project/${projectId}`, { method: 'DELETE' });
     assert.strictEqual(delRes.status, 200);
   } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    server.close();
+    fs.rmSync(testDataDir, { recursive: true, force: true });
+  }
+});
+
+test('REST API - enforces Bearer auth when AGENTICLEAF_API_KEY is configured', async () => {
+  const testDataDir = path.join(__dirname, '../data/test_api_auth_' + Date.now());
+  const projectStore = new ProjectStore(testDataDir);
+  const clsiEngine = new CLSIEngine();
+  const app = createServer({ projectStore, clsiEngine, apiKey: 'super-secret-token' });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Health endpoint stays accessible for probes
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.strictEqual(healthRes.status, 200);
+
+    // Unauthenticated API request is rejected
+    const unauthRes = await fetch(`${baseUrl}/api/projects`);
+    assert.strictEqual(unauthRes.status, 401);
+
+    // Wrong Bearer token is rejected
+    const wrongRes = await fetch(`${baseUrl}/api/projects`, {
+      headers: { Authorization: 'Bearer wrong-token' }
+    });
+    assert.strictEqual(wrongRes.status, 401);
+
+    // Valid Bearer token succeeds
+    const okRes = await fetch(`${baseUrl}/api/projects`, {
+      headers: { Authorization: 'Bearer super-secret-token' }
+    });
+    assert.strictEqual(okRes.status, 200);
+  } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     server.close();
     fs.rmSync(testDataDir, { recursive: true, force: true });
   }

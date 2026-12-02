@@ -97,3 +97,155 @@ Required competencies:
   // Cleanup
   fs.rmSync(testDataDir, { recursive: true, force: true });
 });
+
+test('ResumeTailor - escapeLatex handles all special characters without double-escaping', () => {
+  const input = 'Cost: $100 & 50% #1_rank {a} ^b ~c \\path';
+  const escaped = ResumeTailor.escapeLatex(input);
+  assert.strictEqual(
+    escaped,
+    'Cost: \\$100 \\& 50\\% \\#1\\_rank \\{a\\} \\textasciicircum{}b \\textasciitilde{}c \\textbackslash{}path'
+  );
+});
+
+test('ResumeTailor - section-bounded regex never overwrites subsequent sections when itemize is missing', async () => {
+  const testDataDir = path.join(__dirname, '../data/test_resume_bounded_' + Date.now());
+  const projectStore = new ProjectStore(testDataDir);
+  const clsiEngine = new CLSIEngine();
+
+  const customLayoutResume = [
+    '\\documentclass{article}',
+    '\\begin{document}',
+    '\\section*{Professional Summary}',
+    'Plain paragraph summary without itemize.',
+    '',
+    '\\section*{Technical Skills}',
+    '\\textbf{Languages}: Python, TypeScript, Go',
+    '',
+    '\\section*{Experience}',
+    '\\textbf{Acme Corp} --- Lead Engineer \\hfill 2021--Present\\\\',
+    '\\begin{itemize}',
+    '\\item Architected resilient microservices.',
+    '\\item Mentored 5 engineers.',
+    '\\end{itemize}',
+    '\\end{document}'
+  ].join('\n');
+
+  const project = await projectStore.createProject({
+    name: 'Custom Layout Resume',
+    rootResourcePath: 'resume.tex',
+    initialFiles: { 'resume.tex': customLayoutResume }
+  });
+
+  try {
+    const result = await ResumeTailor.tailorResume(projectStore, clsiEngine, {
+      projectId: project.id,
+      jobDescription: 'Seeking engineer skilled in Node.js, Python, Docker, Kubernetes.',
+      targetFile: 'resume.tex',
+      preserveOriginal: true,
+      targetPageCount: 1
+    });
+
+    assert.strictEqual(result.success, true);
+    const updated = await projectStore.readFile(project.id, 'resume.tex');
+    // Experience section heading and bullets must remain completely untouched
+    assert.ok(updated.includes('\\section*{Experience}'));
+    assert.ok(updated.includes('\\item Architected resilient microservices.'));
+    assert.ok(updated.includes('\\item Mentored 5 engineers.'));
+    // Must not inject Core Competencies into Experience's itemize
+    assert.ok(!updated.includes('Core Competencies'));
+    // Plain paragraph summary must remain intact
+    assert.ok(updated.includes('Plain paragraph summary without itemize.'));
+  } finally {
+    fs.rmSync(testDataDir, { recursive: true, force: true });
+  }
+});
+
+test('ResumeTailor - _replaceInSection avoids $-token corruption in String.prototype.replace', () => {
+  const source = [
+    '\\section*{Professional Summary}',
+    '\\begin{itemize}',
+    '\\item Original summary.',
+    '\\end{itemize}',
+    '\\section*{Experience}',
+    '\\begin{itemize}',
+    '\\item Kept bullet.',
+    '\\end{itemize}'
+  ].join('\n');
+
+  const replacementWithDollarTokens = 'Saved \\$100M, $1 $& $$ $\' handled literally.';
+  const updated = ResumeTailor._replaceInSection(
+    source,
+    /\\section\*?\{Professional Summary\}/i,
+    (body) => body.replace(
+      /(\\begin\{itemize\}[\s\S]*?\\item\s*)([\s\S]*?)(\\end\{itemize\})/i,
+      (_, prefix, _old, suffix) => `${prefix}${replacementWithDollarTokens}\n${suffix}`
+    )
+  );
+
+  assert.ok(updated.includes(replacementWithDollarTokens));
+  assert.ok(updated.includes('\\section*{Experience}'));
+  assert.ok(updated.includes('\\item Kept bullet.'));
+});
+
+test('ResumeTailor - preserves initial .original.tex and checkpoint-original across repeat runs', async () => {
+  const testDataDir = path.join(__dirname, '../data/test_resume_repeat_' + Date.now());
+  const projectStore = new ProjectStore(testDataDir);
+  const clsiEngine = new CLSIEngine();
+
+  const initialResume = [
+    '\\documentclass{article}',
+    '\\begin{document}',
+    '\\section*{Professional Summary}',
+    '\\begin{itemize}',
+    '\\item Initial unedited summary text.',
+    '\\end{itemize}',
+    '\\section*{Technical Skills}',
+    '\\begin{itemize}',
+    '\\item \\textbf{Languages}: Python, Go',
+    '\\end{itemize}',
+    '\\end{document}'
+  ].join('\n');
+
+  const project = await projectStore.createProject({
+    name: 'Repeat Tailor Resume',
+    rootResourcePath: 'resume.tex',
+    initialFiles: { 'resume.tex': initialResume }
+  });
+
+  try {
+    // First tailoring run
+    const run1 = await ResumeTailor.tailorResume(projectStore, clsiEngine, {
+      projectId: project.id,
+      jobDescription: 'Node.js, TypeScript, Distributed Systems',
+      targetFile: 'resume.tex',
+      preserveOriginal: true,
+      targetPageCount: 1
+    });
+    assert.strictEqual(run1.success, true);
+
+    const projectDir = projectStore.getProjectDir(project.id);
+    const checkpointShaAfterRun1 = (await projectStore._git(projectDir, ['rev-parse', 'checkpoint-original'])).trim();
+
+    // Second tailoring run with a different JD
+    const run2 = await ResumeTailor.tailorResume(projectStore, clsiEngine, {
+      projectId: project.id,
+      jobDescription: 'Rust, Kubernetes, PostgreSQL, Redis',
+      targetFile: 'resume.tex',
+      preserveOriginal: true,
+      targetPageCount: 1
+    });
+    assert.strictEqual(run2.success, true);
+
+    // True initial resume.original.tex must be unchanged
+    const preservedOriginal = await projectStore.readFile(project.id, 'resume.original.tex');
+    assert.strictEqual(preservedOriginal, initialResume);
+    assert.ok(preservedOriginal.includes('Initial unedited summary text.'));
+    assert.ok(!preservedOriginal.includes('Node.js'));
+
+    // checkpoint-original tag must still point to the initial checkpoint commit
+    const checkpointShaAfterRun2 = (await projectStore._git(projectDir, ['rev-parse', 'checkpoint-original'])).trim();
+    assert.strictEqual(checkpointShaAfterRun2, checkpointShaAfterRun1);
+  } finally {
+    fs.rmSync(testDataDir, { recursive: true, force: true });
+  }
+});

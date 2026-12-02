@@ -1,6 +1,8 @@
 const express = require('express')
 const path = require('path')
 const fs = require('fs')
+const os = require('os')
+const crypto = require('crypto')
 const ProjectStore = require('../core/storage/project-store')
 const CLSIEngine = require('../core/compiler/clsi-engine')
 const ResumeTailor = require('../core/workflows/resume-tailor')
@@ -14,8 +16,9 @@ function createServer(options = {}) {
 
   const projectStore = options.projectStore || new ProjectStore()
   const clsiEngine = options.clsiEngine || new CLSIEngine()
+  const apiKey = options.apiKey !== undefined ? options.apiKey : process.env.AGENTICLEAF_API_KEY
 
-  // Health check
+  // Health check (unauthenticated for liveness/readiness probes)
   app.get('/health', (req, res) => {
     res.json({
       status: 'ok',
@@ -24,6 +27,23 @@ function createServer(options = {}) {
       timestamp: new Date().toISOString()
     })
   })
+
+  // Optional Bearer token authentication when AGENTICLEAF_API_KEY is configured
+  if (apiKey) {
+    const expectedDigest = crypto.createHash('sha256').update(String(apiKey)).digest()
+    app.use((req, res, next) => {
+      const authHeader = req.headers.authorization || ''
+      if (!authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Unauthorized: Bearer token required' })
+      }
+      const token = authHeader.slice(7)
+      const tokenDigest = crypto.createHash('sha256').update(token).digest()
+      if (!crypto.timingSafeEqual(tokenDigest, expectedDigest)) {
+        return res.status(401).json({ error: 'Unauthorized: Invalid API key' })
+      }
+      return next()
+    })
+  }
 
   // ==========================================
   // Upstream Overleaf CLSI Compatible Endpoints
@@ -39,10 +59,16 @@ function createServer(options = {}) {
       const compiler = options.compiler || 'tectonic'
       const timeout = options.timeout || 60
 
-      // Ensure project exists; create if not exists
+      // Ensure project exists; create if not exists (safe under concurrent requests)
       const projectDir = projectStore.getProjectDir(projectId)
       if (!fs.existsSync(projectDir)) {
-        await projectStore.createProject({ id: projectId, rootResourcePath, compiler })
+        try {
+          await projectStore.createProject({ id: projectId, rootResourcePath, compiler })
+        } catch (createErr) {
+          if (!createErr.message || !createErr.message.includes('already exists')) {
+            throw createErr
+          }
+        }
       }
 
       // Write resources if provided in CLSI payload
@@ -105,7 +131,7 @@ function createServer(options = {}) {
       const { projectId, filename } = req.params
       const safeFilename = PathSanitizer.sanitizeFilename(filename)
       const projectDir = projectStore.getProjectDir(projectId)
-      const filePath = path.join(projectDir, 'output', safeFilename)
+      const filePath = PathSanitizer.safeJoin(path.join(projectDir, 'output'), safeFilename)
 
       if (!fs.existsSync(filePath)) {
         return res.status(404).json({ error: `Output file '${filename}' not found` })
@@ -301,8 +327,9 @@ function createServer(options = {}) {
         return res.status(404).json({ error: 'Compiled PDF not found. Compile the project first.' })
       }
 
+      const safeProjectId = PathSanitizer.sanitizeFilename(req.params.id)
       res.setHeader('Content-Type', 'application/pdf')
-      res.setHeader('Content-Disposition', `attachment; filename="${req.params.id}.pdf"`)
+      res.setHeader('Content-Disposition', `attachment; filename="${safeProjectId}.pdf"`)
       fs.createReadStream(pdfPath).pipe(res)
     } catch (err) {
       res.status(500).json({ error: err.message })
@@ -311,17 +338,28 @@ function createServer(options = {}) {
 
   // GET /api/projects/:id/export/zip
   app.get('/api/projects/:id/export/zip', async (req, res) => {
+    let tempZip = null
     try {
-      const tempZip = path.join('/tmp', `export_${req.params.id}_${Date.now()}.zip`)
+      const safeProjectId = PathSanitizer.sanitizeFilename(req.params.id)
+      tempZip = path.join(os.tmpdir(), `export_${safeProjectId}_${Date.now()}.zip`)
       await projectStore.exportZip(req.params.id, tempZip)
       res.setHeader('Content-Type', 'application/zip')
-      res.setHeader('Content-Disposition', `attachment; filename="${req.params.id}.zip"`)
+      res.setHeader('Content-Disposition', `attachment; filename="${safeProjectId}.zip"`)
+      const cleanup = () => {
+        if (tempZip) {
+          try { fs.unlinkSync(tempZip) } catch (_) {}
+          tempZip = null
+        }
+      }
       const stream = fs.createReadStream(tempZip)
-      stream.on('close', () => {
-        try { fs.unlinkSync(tempZip) } catch (_) {}
-      })
+      stream.on('close', cleanup)
+      stream.on('error', cleanup)
+      res.on('close', cleanup)
       stream.pipe(res)
     } catch (err) {
+      if (tempZip) {
+        try { fs.unlinkSync(tempZip) } catch (_) {}
+      }
       res.status(500).json({ error: err.message })
     }
   })
@@ -352,10 +390,57 @@ function createServer(options = {}) {
 }
 
 function startServer(port = process.env.PORT || 3013, options = {}) {
-  const app = createServer(options)
-  const server = app.listen(port, () => {
-    console.log(`AgenticLeaf REST API listening on port ${port}`)
+  const resolvedPort = port !== undefined && port !== null ? port : (process.env.PORT || 3013)
+  const host = options.host || process.env.HOST || '127.0.0.1'
+  const projectStore = options.projectStore || new ProjectStore()
+  const clsiEngine = options.clsiEngine || new CLSIEngine()
+
+  if (options.skipDependencyCheck !== true) {
+    clsiEngine.verifyDependencies()
+  }
+
+  const app = createServer({ ...options, projectStore, clsiEngine })
+  const server = app.listen(resolvedPort, host, () => {
+    console.log(`AgenticLeaf REST API listening on http://${host}:${resolvedPort}`)
   })
+
+  if (options.handleSignals !== false) {
+    let shuttingDown = false
+    const shutdown = (signal) => {
+      if (shuttingDown) return
+      shuttingDown = true
+      console.log(`Received ${signal}, shutting down AgenticLeaf REST API gracefully...`)
+
+      const forceTimer = setTimeout(() => {
+        console.error('Graceful shutdown timed out, forcing exit')
+        process.exit(1)
+      }, 10000)
+      forceTimer.unref()
+
+      server.close((err) => {
+        clearTimeout(forceTimer)
+        if (err) {
+          console.error('Error closing HTTP server:', err)
+          process.exit(1)
+        }
+        process.exit(0)
+      })
+
+      if (typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections()
+      }
+    }
+
+    const onSigInt = () => shutdown('SIGINT')
+    const onSigTerm = () => shutdown('SIGTERM')
+    process.once('SIGINT', onSigInt)
+    process.once('SIGTERM', onSigTerm)
+    server.once('close', () => {
+      process.removeListener('SIGINT', onSigInt)
+      process.removeListener('SIGTERM', onSigTerm)
+    })
+  }
+
   return server
 }
 
